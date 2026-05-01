@@ -1,83 +1,99 @@
-{{-- resources/views/billing/index.blade.php --}}
 @extends('layouts.app')
 
 @section('content')
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <h2>Billing Center</h2>
-    <div>
-        <a href="{{ route('reports.revenue') }}" class="btn btn-info">Revenue Reports</a>
+<div class="container-fluid">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2>Billing Center</h2>
+        <div>
+            <a href="{{ route('reports.revenue') }}" class="btn btn-info">Revenue Reports</a>
+        </div>
     </div>
-</div>
 
-<div class="row mb-4">
-    <div class="col-md-3">
-        <div class="stat-card">
-            <h6>Total Revenue</h6>
-            <h4>${{ number_format($transactions->where('payment_status', 'paid')->sum('paid_amount'), 2) }}</h4>
+    <div class="row mb-4">
+        <div class="col-md-3">
+            <div class="card bg-primary text-white">
+                <div class="card-body">
+                    <h6>Total Revenue</h6>
+                    <h3>${{ number_format($summary['total_revenue'] ?? 0, 2) }}</h3>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <div class="card bg-warning text-white">
+                <div class="card-body">
+                    <h6>Outstanding Balance</h6>
+                    <h3>${{ number_format($summary['outstanding_balance'] ?? 0, 2) }}</h3>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <div class="card bg-success text-white">
+                <div class="card-body">
+                    <h6>Today's Collection</h6>
+                    <h3>${{ number_format($summary['today_collection'] ?? 0, 2) }}</h3>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <div class="card bg-danger text-white">
+                <div class="card-body">
+                    <h6>Pending Payments</h6>
+                    <h3>{{ $summary['pending_count'] ?? 0 }}</h3>
+                </div>
+            </div>
         </div>
     </div>
-    <div class="col-md-3">
-        <div class="stat-card">
-            <h6>Outstanding Balance</h6>
-            <h4 class="text-warning">${{ number_format($transactions->sum('outstanding_balance'), 2) }}</h4>
-        </div>
-    </div>
-    <div class="col-md-3">
-        <div class="stat-card">
-            <h6>Today's Collection</h6>
-            <h4>${{ number_format($transactions->whereDate('payment_date', today())->sum('paid_amount'), 2) }}</h4>
-        </div>
-    </div>
-    <div class="col-md-3">
-        <div class="stat-card">
-            <h6>Pending Payments</h6>
-            <h4 class="text-danger">{{ $transactions->where('payment_status', 'pending')->count() }}</h4>
-        </div>
-    </div>
-</div>
 
-<div class="card">
-    <div class="card-body">
-        <div class="table-responsive">
-            <table class="table table-hover">
-                <thead>
-                    <tr>
-                        <th>Invoice #</th>
-                        <th>Patient</th>
-                        <th>Date</th>
-                        <th>Total Amount</th>
-                        <th>Paid</th>
-                        <th>Balance</th>
-                        <th>Status</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach($transactions as $transaction)
-                    <tr>
-                        <td><strong>{{ $transaction->invoice_number }}</strong></td>
-                        <td>{{ $transaction->patient->full_name }}</td>
-                        <td>{{ $transaction->created_at->format('d M Y') }}</td>
-                        <td>${{ number_format($transaction->total_amount, 2) }}</td>
-                        <td>${{ number_format($transaction->paid_amount, 2) }}</td>
-                        <td>${{ number_format($transaction->outstanding_balance, 2) }}</td>
-                        <td>
-                            <span class="badge bg-{{ $transaction->payment_status == 'paid' ? 'success' : ($transaction->payment_status == 'pending' ? 'danger' : 'warning') }}">
-                                {{ ucfirst($transaction->payment_status) }}
-                            </span>
-                        </td>
-                        <td>
-                            <a href="{{ route('billing.show', $transaction) }}" class="btn btn-sm btn-info">View Details</a>
-                            @if($transaction->payment_status != 'paid' && $transaction->outstanding_balance > 0)
-                                <button class="btn btn-sm btn-success" onclick="showPaymentModal({{ $transaction->id }})">Pay Now</button>
-                            @endif
-                        </td>
-                    </tr>
-                    @endforeach
-                </tbody>
-            </table>
+    <div class="card">
+        <div class="card-body">
+            <div class="table-responsive">
+                <table class="table table-hover">
+                    <thead>
+                        <tr>
+                            <th>Invoice #</th>
+                            <th>Patient</th>
+                            <th>Date</th>
+                            <th>Total Amount</th>
+                            <th>Paid</th>
+                            <th>Balance</th>
+                            <th>Status</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @forelse($transactions as $transaction)
+                        <tr>
+                            <td><strong>{{ $transaction->invoice_number }}</strong></td>
+                            <td>
+                                {{ $transaction->patient->full_name }}<br>
+                                <small class="text-muted">{{ $transaction->patient->phone }}</small>
+                            </td>
+                            <td>{{ $transaction->created_at->format('M d, Y') }}</td>
+                            <td>${{ number_format($transaction->total_amount, 2) }}</td>
+                            <td>${{ number_format($transaction->paid_amount, 2) }}</td>
+                            <td>${{ number_format($transaction->outstanding_balance, 2) }}</td>
+                            <td>
+                                <span class="badge bg-{{ $transaction->payment_status == 'paid' ? 'success' : ($transaction->payment_status == 'pending' ? 'danger' : 'warning') }}">
+                                    {{ ucfirst($transaction->payment_status) }}
+                                </span>
+                            </td>
+                            <td>
+                                <a href="{{ route('billing.show', $transaction) }}" class="btn btn-sm btn-info">View</a>
+                                @if($transaction->payment_status != 'paid' && $transaction->outstanding_balance > 0)
+                                    <button class="btn btn-sm btn-success" onclick="showPaymentModal({{ $transaction->id }}, {{ $transaction->outstanding_balance }})">Pay</button>
+                                @endif
+                            </td>
+                        </tr>
+                        @empty
+                        <tr>
+                            <td colspan="8" class="text-center">No transactions found.</td>
+                        </tr>
+                        @endforelse
+                    </tbody>
+                </table>
+            </div>
+            {{ $transactions->links() }}
         </div>
-        {{ $transactions->links() }}
     </div>
 </div>
 
@@ -116,20 +132,17 @@
 </div>
 
 <script>
-function showPaymentModal(transactionId) {
-    let modal = document.getElementById('paymentModal');
-    let form = document.getElementById('paymentForm');
+function showPaymentModal(transactionId, outstandingBalance) {
+    const modal = new bootstrap.Modal(document.getElementById('paymentModal'));
+    const form = document.getElementById('paymentForm');
+    const amountInput = document.getElementById('paymentAmount');
+    
     form.action = '/billing/' + transactionId + '/payment';
+    amountInput.max = outstandingBalance;
+    amountInput.value = outstandingBalance;
+    amountInput.placeholder = 'Max: $' + outstandingBalance;
     
-    // Set max amount
-    fetch('/billing/' + transactionId + '/details')
-        .then(response => response.json())
-        .then(data => {
-            document.getElementById('paymentAmount').max = data.outstanding_balance;
-            document.getElementById('paymentAmount').placeholder = 'Max: $' + data.outstanding_balance;
-        });
-    
-    new bootstrap.Modal(modal).show();
+    modal.show();
 }
 </script>
 @endsection

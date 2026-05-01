@@ -39,6 +39,10 @@ class AppointmentController extends Controller
     
     public function store(Request $request)
     {
+        // Log the incoming request
+        \Log::info('Appointment submission received:', $request->all());
+        
+        // Validate the request
         $validated = $request->validate([
             'patient_id' => 'required|exists:patients,id',
             'doctor_id' => 'required|exists:doctors,id',
@@ -48,23 +52,24 @@ class AppointmentController extends Controller
             'notes' => 'nullable|string',
         ]);
         
-        $appointmentDateTime = Carbon::parse($validated['appointment_datetime']);
-        $endTime = $appointmentDateTime->copy()->addMinutes(30);
-        
-        DB::beginTransaction();
-        
         try {
+            DB::beginTransaction();
+            
+            $appointmentDateTime = Carbon::parse($validated['appointment_datetime']);
+            $endTime = $appointmentDateTime->copy()->addMinutes(30);
+            
             // Check for overlapping appointments
             $conflict = Appointment::where('doctor_id', $validated['doctor_id'])
                 ->where('status', '!=', 'cancelled')
                 ->where(function ($query) use ($appointmentDateTime, $endTime) {
                     $query->whereBetween('appointment_datetime', [$appointmentDateTime, $endTime])
-                          ->orWhereBetween(DB::raw("DATE_ADD(appointment_datetime, INTERVAL 30 MINUTE)"), [$appointmentDateTime, $endTime]);
+                          ->orWhereBetween('appointment_datetime', [$appointmentDateTime->subMinutes(30), $appointmentDateTime]);
                 })
                 ->exists();
                 
             if ($conflict) {
-                return back()->withErrors(['appointment_datetime' => 'This time slot is already booked.'])->withInput();
+                DB::rollback();
+                return back()->with('error', 'This time slot is already booked.')->withInput();
             }
             
             // Check doctor availability
@@ -78,47 +83,70 @@ class AppointmentController extends Controller
                 ->first();
                 
             if (!$schedule || $time < $schedule->start_time || $time > $schedule->end_time) {
-                return back()->withErrors(['appointment_datetime' => 'Doctor is not available at this time.'])->withInput();
+                DB::rollback();
+                return back()->with('error', 'Doctor is not available at this time.')->withInput();
             }
             
             // Create appointment
-            $appointment = Appointment::create($validated);
+            $appointment = Appointment::create([
+                'patient_id' => $validated['patient_id'],
+                'doctor_id' => $validated['doctor_id'],
+                'service_id' => $validated['service_id'] ?? null,
+                'appointment_datetime' => $appointmentDateTime,
+                'status' => 'pending',
+                'symptoms' => $validated['symptoms'] ?? null,
+                'notes' => $validated['notes'] ?? null,
+            ]);
+            
+            \Log::info('Appointment created:', ['id' => $appointment->id]);
             
             // Calculate fee
+            $doctorFee = $doctor->consultation_fee;
             $serviceFee = 0;
-            if ($validated['service_id']) {
+            
+            if (!empty($validated['service_id'])) {
                 $service = Service::find($validated['service_id']);
-                $serviceFee = $service->fee;
+                if ($service) {
+                    $serviceFee = $service->fee;
+                }
             }
             
-            $totalAmount = $doctor->consultation_fee + $serviceFee;
+            $totalAmount = $doctorFee + $serviceFee;
+            $invoiceNumber = 'INV-' . date('Ymd') . '-' . str_pad($appointment->id, 4, '0', STR_PAD_LEFT);
             
             // Create transaction
-            Transaction::create([
+            $transaction = Transaction::create([
                 'appointment_id' => $appointment->id,
                 'patient_id' => $validated['patient_id'],
-                'invoice_number' => 'INV-' . date('Ymd') . '-' . str_pad($appointment->id, 4, '0', STR_PAD_LEFT),
+                'invoice_number' => $invoiceNumber,
                 'total_amount' => $totalAmount,
                 'paid_amount' => 0,
                 'outstanding_balance' => $totalAmount,
                 'payment_status' => 'pending',
+                'payment_method' => null,
+                'additional_services' => null,
+                'notes' => 'Initial invoice for appointment',
+                'payment_date' => null,
             ]);
+            
+            \Log::info('Transaction created:', ['id' => $transaction->id]);
             
             DB::commit();
             
             return redirect()->route('appointments.show', $appointment)
-                ->with('success', 'Appointment scheduled successfully!');
+                ->with('success', 'Appointment scheduled successfully! Total amount: $' . number_format($totalAmount, 2));
                 
         } catch (\Exception $e) {
             DB::rollback();
-            return back()->with('error', 'Failed to schedule appointment. Please try again.')->withInput();
+            \Log::error('Appointment creation failed: ' . $e->getMessage());
+            \Log::error('Stack trace: ' . $e->getTraceAsString());
+            return back()->with('error', 'Failed to schedule appointment. Error: ' . $e->getMessage())->withInput();
         }
     }
     
     public function show(Appointment $appointment)
     {
         $appointment->load(['patient', 'doctor', 'service', 'transaction']);
-        
         return view('appointments.show', compact('appointment'));
     }
     
@@ -143,13 +171,7 @@ class AppointmentController extends Controller
             'notes' => 'nullable|string',
         ]);
         
-        $oldStatus = $appointment->status;
         $appointment->update($validated);
-        
-        // If status changed to completed, update any related info
-        if ($oldStatus != 'completed' && $validated['status'] == 'completed') {
-            // Add any post-appointment logic here
-        }
         
         return redirect()->route('appointments.show', $appointment)
             ->with('success', 'Appointment updated successfully!');
@@ -166,13 +188,12 @@ class AppointmentController extends Controller
         }
         
         $newDateTime = Carbon::parse($request->new_datetime);
-        $endTime = $newDateTime->copy()->addMinutes(30);
         
         // Check for conflicts
         $conflict = Appointment::where('doctor_id', $appointment->doctor_id)
             ->where('id', '!=', $appointment->id)
             ->where('status', '!=', 'cancelled')
-            ->whereBetween('appointment_datetime', [$newDateTime, $endTime])
+            ->whereBetween('appointment_datetime', [$newDateTime, $newDateTime->copy()->addMinutes(30)])
             ->exists();
             
         if ($conflict) {
@@ -196,26 +217,10 @@ class AppointmentController extends Controller
         DB::beginTransaction();
         
         try {
-            $appointment->cancel('Cancelled by administrator');
-            
-            // Process refund if applicable
-            if ($appointment->transaction && $appointment->transaction->paid_amount > 0) {
-                $refundAmount = $appointment->transaction->paid_amount;
-                
-                // Apply cancellation fee if within 24 hours
-                $hoursUntilAppointment = now()->diffInHours($appointment->appointment_datetime);
-                if ($hoursUntilAppointment < 24) {
-                    $cancellationFee = $appointment->transaction->total_amount * 0.2; // 20% fee
-                    $refundAmount = max(0, $appointment->transaction->paid_amount - $cancellationFee);
-                }
-                
-                $appointment->transaction->paid_amount = 0;
-                $appointment->transaction->outstanding_balance = $appointment->transaction->total_amount;
-                $appointment->transaction->payment_status = 'refunded';
-                $appointment->transaction->notes = ($appointment->transaction->notes ? $appointment->transaction->notes . "\n" : '') .
-                    "Refund processed: $" . number_format($refundAmount, 2) . " on " . now()->toDateTimeString();
-                $appointment->transaction->save();
-            }
+            $appointment->status = 'cancelled';
+            $appointment->cancelled_at = now();
+            $appointment->cancellation_reason = 'Cancelled by administrator';
+            $appointment->save();
             
             DB::commit();
             
@@ -224,7 +229,7 @@ class AppointmentController extends Controller
                 
         } catch (\Exception $e) {
             DB::rollback();
-            return back()->with('error', 'Failed to cancel appointment. Please try again.');
+            return back()->with('error', 'Failed to cancel appointment.');
         }
     }
     
@@ -232,26 +237,9 @@ class AppointmentController extends Controller
     {
         $appointments = Appointment::with(['patient', 'doctor'])
             ->whereIn('status', ['confirmed', 'pending'])
-            ->whereBetween('appointment_datetime', [now()->subDays(30), now()->addDays(60)])
             ->get();
             
-        $events = $appointments->map(function($appointment) {
-            return [
-                'id' => $appointment->id,
-                'title' => $appointment->patient->full_name . ' - ' . $appointment->doctor->full_name,
-                'start' => $appointment->appointment_datetime->toIso8601String(),
-                'end' => $appointment->appointment_datetime->copy()->addMinutes(30)->toIso8601String(),
-                'color' => $appointment->status == 'confirmed' ? '#28a745' : '#ffc107',
-                'url' => route('appointments.show', $appointment),
-                'extendedProps' => [
-                    'patient' => $appointment->patient->full_name,
-                    'doctor' => $appointment->doctor->full_name,
-                    'status' => $appointment->status,
-                ]
-            ];
-        });
-        
-        return view('appointments.calendar', compact('events'));
+        return view('appointments.calendar', compact('appointments'));
     }
     
     public function getAvailableSlots(Request $request)
@@ -283,14 +271,13 @@ class AppointmentController extends Controller
             $slotTime = date('H:i:s', $time);
             $slotDateTime = Carbon::parse($date->format('Y-m-d') . ' ' . $slotTime);
             
-            // Skip past slots
             if ($slotDateTime < now()) {
                 continue;
             }
             
-            // Check if slot is already booked
             $isBooked = Appointment::where('doctor_id', $doctor->id)
-                ->where('appointment_datetime', $slotDateTime)
+                ->whereDate('appointment_datetime', $date)
+                ->whereTime('appointment_datetime', $slotTime)
                 ->where('status', '!=', 'cancelled')
                 ->exists();
             
